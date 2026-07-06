@@ -26,6 +26,8 @@ Usage:
 import argparse
 import io
 import pickle
+import time
+from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timezone
 
 from google.cloud import bigquery
@@ -61,6 +63,22 @@ def parse_args():
     parser.add_argument("--minio-access-key", type=str, required=True)
     parser.add_argument("--minio-secret-key", type=str, required=True)
     parser.add_argument("--secure", action="store_true")
+    parser.add_argument(
+        "--parallel",
+        action="store_true",
+        help="Entraîne les modèles en parallèle via ProcessPoolExecutor (CPU-bound)."
+    )
+    parser.add_argument(
+        "--max-workers",
+        type=int,
+        default=4,
+        help="Nombre de processus pour l'entraînement parallèle."
+    )
+    parser.add_argument(
+        "--benchmark",
+        action="store_true",
+        help="Compare l'entraînement séquentiel et parallèle, puis affiche le speedup."
+    )
     return parser.parse_args()
 
 
@@ -98,6 +116,63 @@ def train_one_model(device_df, contamination):
     )
     model.fit(features)
     return model
+
+
+def train_one_device_worker(payload):
+    """
+    Worker de process : entraîne le modèle d'un appareil et le renvoie.
+
+    Défini au niveau module (donc picklable) car ProcessPoolExecutor sérialise
+    la fonction et ses arguments pour les envoyer aux processus enfants — c'est
+    le coût de communication du multiprocessing évoqué en cours. Le worker fait
+    UNIQUEMENT du calcul (CPU-bound) : pas d'I/O MinIO ici, la sauvegarde reste
+    dans le process principal.
+
+    Parameters
+    ----------
+    payload : tuple
+        (device, device_df, contamination)
+
+    Returns
+    -------
+    tuple
+        (device, n_rows, model)
+    """
+    device, device_df, contamination = payload
+    model = train_one_model(device_df, contamination)
+    return device, len(device_df), model
+
+
+def build_training_payloads(df, devices, contamination, min_rows=10):
+    """
+    Prépare la liste des (device, device_df, contamination) à entraîner,
+    en écartant les appareils avec trop peu de données.
+    """
+    payloads = []
+    for device in devices:
+        device_df = df[df["device"] == device]
+        if len(device_df) < min_rows:
+            print(f"[SKIP] {device} : trop peu de donnees ({len(device_df)} lignes)")
+            continue
+        payloads.append((device, device_df, contamination))
+    return payloads
+
+
+def train_sequential(payloads):
+    """
+    Entraînement séquentiel (baseline). Retourne [(device, n_rows, model), ...].
+    """
+    return [train_one_device_worker(p) for p in payloads]
+
+
+def train_parallel(payloads, max_workers):
+    """
+    Entraînement parallèle via ProcessPoolExecutor (CPU-bound → multiprocessing,
+    contourne le GIL). Chaque appareil est entraîné dans un processus séparé ;
+    le modèle est sérialisé pour revenir au process principal.
+    """
+    with ProcessPoolExecutor(max_workers=max_workers) as executor:
+        return list(executor.map(train_one_device_worker, payloads))
 
 
 def save_model_to_minio(client, bucket, prefix, device, model):
@@ -156,24 +231,47 @@ def main():
     print(f"\nLignes de features lues : {len(df)}")
 
     devices = sorted(df["device"].unique().tolist())
-    trained = []
+    payloads = build_training_payloads(df, devices, args.contamination)
 
-    for device in devices:
-        device_df = df[df["device"] == device]
-        if len(device_df) < 10:
-            print(f"[SKIP] {device} : trop peu de donnees ({len(device_df)} lignes)")
-            continue
-        model = train_one_model(device_df, args.contamination)
+    # --- Entraînement : séquentiel, parallèle, ou benchmark des deux ---
+    if args.benchmark:
+        start = time.perf_counter()
+        results_seq = train_sequential(payloads)
+        t_sequential = time.perf_counter() - start
+
+        start = time.perf_counter()
+        results = train_parallel(payloads, args.max_workers)
+        t_parallel = time.perf_counter() - start
+
+        speedup = t_sequential / t_parallel if t_parallel > 0 else float("inf")
+        print("\n=== Benchmark entrainement (Cours 2, CPU-bound) ===")
+        print(f"Séquentiel : {t_sequential*1000:.1f} ms")
+        print(f"Parallèle  : {t_parallel*1000:.1f} ms ({args.max_workers} processus)")
+        print(f"Speedup    : {speedup:.2f}x")
+        if speedup < 1:
+            print("Note : < 1 = le coût de création des processus + sérialisation "
+                  "dépasse le temps de calcul (modèles trop petits). Attendu à cette "
+                  "échelle ; le multiprocessing paie sur des charges plus lourdes.")
+    elif args.parallel:
+        results = train_parallel(payloads, args.max_workers)
+    else:
+        results = train_sequential(payloads)
+
+    # --- Sauvegarde des modèles dans MinIO (I/O, dans le process principal) ---
+    trained = []
+    for device, n_rows, model in results:
         object_name = save_model_to_minio(
             minio_client, args.bucket, args.model_prefix, device, model
         )
-        trained.append((device, len(device_df), object_name))
-        print(f"[OK] {device} : entraine sur {len(device_df)} lignes -> {object_name}")
+        trained.append((device, n_rows, object_name))
+        print(f"[OK] {device} : entraine sur {n_rows} lignes -> {object_name}")
 
     finished_at = datetime.now(timezone.utc)
 
     print("\n=== Resume ===")
     print(f"Appareils entraines : {len(trained)}")
+    print(f"Mode                : "
+          f"{'benchmark' if args.benchmark else ('parallèle' if args.parallel else 'séquentiel')}")
     print(f"Debut               : {started_at.isoformat()}")
     print(f"Fin                 : {finished_at.isoformat()}")
     print("Statut              : success")
