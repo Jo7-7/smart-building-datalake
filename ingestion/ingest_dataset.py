@@ -5,17 +5,30 @@ Ce script parcourt un dossier local contenant des fichiers source,
 calcule leurs métadonnées techniques, puis les envoie dans un bucket
 MinIO/S3 représentant la zone Raw du Data Lake.
 
+Optimisation (Cours 2 - parallélisme I/O-bound) :
+    L'ingestion (hash disque + upload réseau MinIO) est I/O-bound. Le GIL de
+    CPython étant relâché pendant les opérations d'I/O, un ThreadPoolExecutor
+    permet de traiter plusieurs fichiers en vrai parallèle. Le flag --benchmark
+    compare la version séquentielle et la version parallèle.
+
 Usage:
     python ingestion/ingest_dataset.py \
         --dataset-root data \
         --bucket raw \
-        --source-name smart_building_dataset
+        --source-name smart_building_dataset \
+        --minio-endpoint localhost:9000 \
+        --minio-access-key minio \
+        --minio-secret-key minio123 \
+        --max-workers 8 \
+        --benchmark
 """
 
 import argparse
 import hashlib
 import json
 import re
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -41,6 +54,8 @@ def parse_args():
     --minio-secret-key : secret key MinIO
     --secure : active HTTPS vers MinIO
     --allowed-extensions : extensions autorisées, séparées par des virgules
+    --max-workers : nombre de threads pour l'ingestion parallèle I/O-bound
+    --benchmark : compare séquentiel vs parallèle et affiche le speedup
     """
     parser = argparse.ArgumentParser(
         description="Ingère un dataset local dans la zone Raw MinIO/S3."
@@ -57,6 +72,17 @@ def parse_args():
         type=str,
         default=".csv,.json,.txt",
         help="Liste des extensions autorisées séparées par des virgules."
+    )
+    parser.add_argument(
+        "--max-workers",
+        type=int,
+        default=8,
+        help="Nombre de threads pour l'ingestion I/O-bound (le GIL est relâché en I/O)."
+    )
+    parser.add_argument(
+        "--benchmark",
+        action="store_true",
+        help="Compare l'ingestion séquentielle et parallèle, puis affiche le speedup."
     )
     return parser.parse_args()
 
@@ -288,6 +314,243 @@ def build_manifest_entry(
     }
 
 
+def process_one_file(file_path, source_name, ingestion_date, dataset_root, client, bucket):
+    """
+    Traite un seul fichier : calcule son hash, l'uploade dans Raw, renvoie son
+    entrée de manifest.
+
+    L'exception est capturée ICI, à l'échelle du fichier : un échec sur un
+    fichier n'interrompt pas les autres workers du pool. C'est ce qui rend la
+    parallélisation sûre et robuste (un fichier corrompu -> une entrée 'failed',
+    pas un crash global).
+
+    Parameters
+    ----------
+    file_path : Path
+        Fichier local à traiter.
+    source_name : str
+        Nom logique de la source.
+    ingestion_date : str
+        Date du run (YYYY-MM-DD).
+    dataset_root : Path
+        Racine du dataset (pour le chemin relatif du manifest).
+    client : Minio
+        Client MinIO partagé (thread-safe via le pool urllib3 sous-jacent).
+    bucket : str
+        Bucket cible.
+
+    Returns
+    -------
+    dict
+        Entrée de manifest ('uploaded' ou 'failed').
+    """
+    file_hash = None
+    try:
+        file_hash = compute_sha256(file_path)
+
+        metric = normalize_metric_folder(file_path.parent.name)
+        object_key = build_raw_object_key(
+            source_name=source_name,
+            ingestion_date=ingestion_date,
+            metric=metric,
+            file_name=file_path.name,
+        )
+
+        upload_to_minio(
+            local_file_path=file_path,
+            object_key=object_key,
+            client=client,
+            bucket=bucket,
+        )
+
+        return build_manifest_entry(
+            local_file_path=file_path,
+            dataset_root=dataset_root,
+            source_name=source_name,
+            ingestion_date=ingestion_date,
+            status="uploaded",
+            file_hash_sha256=file_hash,
+        )
+
+    except Exception as e:
+        return build_manifest_entry(
+            local_file_path=file_path,
+            dataset_root=dataset_root,
+            source_name=source_name,
+            ingestion_date=ingestion_date,
+            status="failed",
+            file_hash_sha256=file_hash,
+            error_message=str(e),
+        )
+
+
+def ingest_sequential(files, source_name, ingestion_date, dataset_root, client, bucket):
+    """
+    Ingestion séquentielle (baseline de référence pour le benchmark).
+
+    Returns
+    -------
+    list[dict]
+        Entrées de manifest, dans l'ordre des fichiers.
+    """
+    return [
+        process_one_file(f, source_name, ingestion_date, dataset_root, client, bucket)
+        for f in files
+    ]
+
+
+def ingest_parallel(files, source_name, ingestion_date, dataset_root, client, bucket, max_workers):
+    """
+    Ingestion parallèle via ThreadPoolExecutor (tâche I/O-bound).
+
+    Le GIL étant relâché pendant les I/O (lecture disque + upload réseau MinIO),
+    les threads s'exécutent réellement en parallèle. executor.map préserve
+    l'ordre des fichiers, donc le manifest reste déterministe.
+
+    Returns
+    -------
+    list[dict]
+        Entrées de manifest, dans l'ordre des fichiers.
+    """
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        return list(
+            executor.map(
+                lambda f: process_one_file(
+                    f, source_name, ingestion_date, dataset_root, client, bucket
+                ),
+                files,
+            )
+        )
+
+
+def main():
+    """
+    Point d'entrée principal du script.
+
+    Steps
+    -----
+    1. Lire les arguments CLI
+    2. Initialiser le client MinIO
+    3. Créer le bucket si nécessaire
+    4. Découvrir les fichiers du dataset
+    5. Uploader les fichiers dans Raw (parallèle, ou benchmark séquentiel vs parallèle)
+    6. Construire et écrire le manifest
+    7. Afficher un résumé d'exécution
+    """
+    args = parse_args()
+
+    allowed_extensions = [
+        ext.strip().lower()
+        for ext in args.allowed_extensions.split(",")
+        if ext.strip()
+    ]
+
+    run_id = generate_run_id()
+    started_at = datetime.now(timezone.utc)
+    ingestion_date = started_at.strftime("%Y-%m-%d")
+    dataset_root = Path(args.dataset_root)
+
+    client = Minio(
+        endpoint=args.minio_endpoint,
+        access_key=args.minio_access_key,
+        secret_key=args.minio_secret_key,
+        secure=args.secure,
+    )
+
+    if not client.bucket_exists(args.bucket):
+        client.make_bucket(args.bucket)
+
+    print("=== Ingestion dataset vers Raw ===")
+    print(f"Source name : {args.source_name}")
+    print(f"Dataset root: {args.dataset_root}")
+    print(f"Bucket      : {args.bucket}")
+    print(f"Run id      : {run_id}")
+    print(f"Max workers : {args.max_workers}")
+
+    files = discover_files(args.dataset_root, allowed_extensions)
+    print(f"\nFichiers découverts : {len(files)}")
+
+    # Étape 5 : ingestion parallèle, avec option de benchmark séquentiel vs parallèle.
+    if args.benchmark:
+        # Passe séquentielle (baseline). Les uploads sont idempotents (même clé
+        # objet), donc la relancer en parallèle juste après ne corrompt rien :
+        # on réécrit les mêmes objets, seul le TEMPS diffère.
+        start = time.perf_counter()
+        ingest_sequential(
+            files, args.source_name, ingestion_date, dataset_root, client, args.bucket
+        )
+        t_sequential = time.perf_counter() - start
+
+        start = time.perf_counter()
+        manifest_entries = ingest_parallel(
+            files, args.source_name, ingestion_date, dataset_root,
+            client, args.bucket, args.max_workers,
+        )
+        t_parallel = time.perf_counter() - start
+
+        speedup = t_sequential / t_parallel if t_parallel > 0 else float("inf")
+        print("\n=== Benchmark I/O (Cours 2) ===")
+        print(f"Séquentiel : {t_sequential:.2f}s")
+        print(f"Parallèle  : {t_parallel:.2f}s ({args.max_workers} threads)")
+        print(f"Speedup    : {speedup:.1f}x")
+    else:
+        manifest_entries = ingest_parallel(
+            files, args.source_name, ingestion_date, dataset_root,
+            client, args.bucket, args.max_workers,
+        )
+
+    # Comptes dérivés du manifest (déterministe, ordre des fichiers préservé).
+    uploaded_count = sum(1 for e in manifest_entries if e["status"] == "uploaded")
+    failed_count = sum(1 for e in manifest_entries if e["status"] == "failed")
+
+    # Log par fichier, dans l'ordre (évite l'entrelacement des prints entre threads).
+    for entry in manifest_entries:
+        if entry["status"] == "uploaded":
+            print(f"[OK] {entry['file_name']} -> {entry['raw_object_key']}")
+        else:
+            print(f"[ERREUR] {entry['local_file_path']} : {entry['error_message']}")
+
+    finished_at = datetime.now(timezone.utc)
+
+    status = "success"
+    if failed_count > 0 and uploaded_count > 0:
+        status = "partial_success"
+    elif failed_count > 0 and uploaded_count == 0:
+        status = "failed"
+
+    manifest = {
+        "run_id": run_id,
+        "pipeline_step": "ingest_dataset",
+        "source_type": "file_dataset",
+        "source_name": args.source_name,
+        "dataset_root": str(dataset_root),
+        "bucket": args.bucket,
+        "started_at": started_at.isoformat(),
+        "finished_at": finished_at.isoformat(),
+        "status": status,
+        "max_workers": args.max_workers,
+        "files_discovered": len(files),
+        "files_uploaded": uploaded_count,
+        "files_failed": failed_count,
+        "files": manifest_entries,
+    }
+
+    manifest_key = write_manifest(
+        client=client,
+        bucket=args.bucket,
+        source_name=args.source_name,
+        ingestion_date=ingestion_date,
+        run_id=run_id,
+        manifest=manifest,
+    )
+
+    print("\n=== Résumé ===")
+    print(f"Fichiers uploadés : {uploaded_count}")
+    print(f"Fichiers en erreur: {failed_count}")
+    print(f"Manifest          : {manifest_key}")
+    print(f"Statut du run     : {status}")
+
+
 def write_manifest(client, bucket, source_name, ingestion_date, run_id, manifest):
     """
     Écrit le manifest JSON du run dans le bucket Raw.
@@ -332,145 +595,6 @@ def write_manifest(client, bucket, source_name, ingestion_date, run_id, manifest
     )
 
     return object_key
-
-
-def main():
-    """
-    Point d'entrée principal du script.
-
-    Steps
-    -----
-    1. Lire les arguments CLI
-    2. Initialiser le client MinIO
-    3. Créer le bucket si nécessaire
-    4. Découvrir les fichiers du dataset
-    5. Uploader les fichiers un par un dans Raw
-    6. Construire et écrire le manifest
-    7. Afficher un résumé d'exécution
-    """
-    args = parse_args()
-
-    allowed_extensions = [
-        ext.strip().lower()
-        for ext in args.allowed_extensions.split(",")
-        if ext.strip()
-    ]
-
-    run_id = generate_run_id()
-    started_at = datetime.now(timezone.utc)
-    ingestion_date = started_at.strftime("%Y-%m-%d")
-    dataset_root = Path(args.dataset_root)
-
-    client = Minio(
-        endpoint=args.minio_endpoint,
-        access_key=args.minio_access_key,
-        secret_key=args.minio_secret_key,
-        secure=args.secure,
-    )
-
-    if not client.bucket_exists(args.bucket):
-        client.make_bucket(args.bucket)
-
-    print("=== Ingestion dataset vers Raw ===")
-    print(f"Source name : {args.source_name}")
-    print(f"Dataset root: {args.dataset_root}")
-    print(f"Bucket      : {args.bucket}")
-    print(f"Run id      : {run_id}")
-
-    files = discover_files(args.dataset_root, allowed_extensions)
-    print(f"\nFichiers découverts : {len(files)}")
-
-    manifest_entries = []
-    uploaded_count = 0
-    failed_count = 0
-
-    for file_path in files:
-        file_hash = None
-
-        try:
-            file_hash = compute_sha256(file_path)
-
-            metric = normalize_metric_folder(file_path.parent.name)
-            object_key = build_raw_object_key(
-                source_name=args.source_name,
-                ingestion_date=ingestion_date,
-                metric=metric,
-                file_name=file_path.name,
-            )
-
-            upload_to_minio(
-                local_file_path=file_path,
-                object_key=object_key,
-                client=client,
-                bucket=args.bucket,
-            )
-
-            entry = build_manifest_entry(
-                local_file_path=file_path,
-                dataset_root=dataset_root,
-                source_name=args.source_name,
-                ingestion_date=ingestion_date,
-                status="uploaded",
-                file_hash_sha256=file_hash,
-            )
-            manifest_entries.append(entry)
-
-            uploaded_count += 1
-            print(f"[OK] {file_path.name} -> {object_key}")
-
-        except Exception as e:
-            entry = build_manifest_entry(
-                local_file_path=file_path,
-                dataset_root=dataset_root,
-                source_name=args.source_name,
-                ingestion_date=ingestion_date,
-                status="failed",
-                file_hash_sha256=file_hash,
-                error_message=str(e),
-            )
-            manifest_entries.append(entry)
-
-            failed_count += 1
-            print(f"[ERREUR] {file_path} : {e}")
-
-    finished_at = datetime.now(timezone.utc)
-
-    status = "success"
-    if failed_count > 0 and uploaded_count > 0:
-        status = "partial_success"
-    elif failed_count > 0 and uploaded_count == 0:
-        status = "failed"
-
-    manifest = {
-        "run_id": run_id,
-        "pipeline_step": "ingest_dataset",
-        "source_type": "file_dataset",
-        "source_name": args.source_name,
-        "dataset_root": str(dataset_root),
-        "bucket": args.bucket,
-        "started_at": started_at.isoformat(),
-        "finished_at": finished_at.isoformat(),
-        "status": status,
-        "files_discovered": len(files),
-        "files_uploaded": uploaded_count,
-        "files_failed": failed_count,
-        "files": manifest_entries,
-    }
-
-    manifest_key = write_manifest(
-        client=client,
-        bucket=args.bucket,
-        source_name=args.source_name,
-        ingestion_date=ingestion_date,
-        run_id=run_id,
-        manifest=manifest,
-    )
-
-    print("\n=== Résumé ===")
-    print(f"Fichiers uploadés : {uploaded_count}")
-    print(f"Fichiers en erreur: {failed_count}")
-    print(f"Manifest          : {manifest_key}")
-    print(f"Statut du run     : {status}")
 
 
 if __name__ == "__main__":

@@ -21,6 +21,8 @@ Usage:
 import argparse
 import io
 import re
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -90,6 +92,17 @@ def parse_args():
         type=str,
         choices=["WRITE_APPEND", "WRITE_TRUNCATE"],
         default="WRITE_APPEND",
+    )
+    parser.add_argument(
+        "--max-workers",
+        type=int,
+        default=4,
+        help="Nombre de threads pour les lectures MinIO (I/O-bound, GIL relâché)."
+    )
+    parser.add_argument(
+        "--benchmark",
+        action="store_true",
+        help="Compare la lecture Staging séquentielle et parallèle, puis affiche le speedup."
     )
     return parser.parse_args()
 
@@ -213,48 +226,113 @@ def transform_sensor_dataframe(df, source_folder, source_file_name):
     return out
 
 
-def build_staging_dataframe(client, bucket, object_names):
+STAGING_COLUMNS = [
+    "event_time",
+    "metric_family",
+    "metric_value",
+    "metric_unit",
+    "entity_name",
+    "source_file_name",
+    "source_folder",
+    "ingested_at",
+]
+
+
+def read_and_transform_object(client, bucket, object_name):
     """
-    Construit le DataFrame Staging global à partir des objets CSV Raw.
+    Lit un objet CSV depuis MinIO et le transforme vers le schéma Staging.
+
+    L'exception est capturée ICI, à l'échelle de l'objet : un CSV illisible ou
+    inattendu n'interrompt pas les autres workers du pool. On renvoie None, et
+    l'objet est simplement ignoré (comportement identique au [WARN] d'origine).
+
+    Parameters
+    ----------
+    client : Minio
+        Client MinIO partagé (thread-safe via le pool urllib3).
+    bucket : str
+        Bucket source.
+    object_name : str
+        Clé de l'objet CSV Raw.
+
+    Returns
+    -------
+    pandas.DataFrame | None
+        DataFrame transformé, ou None si l'objet a été ignoré.
     """
-    frames = []
-
-    for object_name in object_names:
-        source_file_name = Path(object_name).name
-
-        try:
-            source_folder = extract_source_folder(object_name)
-            raw_df = read_csv_from_minio(client, bucket, object_name)
-            stg_df = transform_sensor_dataframe(
-                df=raw_df,
-                source_folder=source_folder,
-                source_file_name=source_file_name,
-            )
-
-            frames.append(stg_df)
-            print(f"[OK] Transformé : {object_name} ({len(stg_df)} lignes)")
-
-        except Exception as e:
-            print(f"[WARN] Objet ignoré : {object_name} | raison : {e}")
-            continue
-
-    if not frames:
-        return pd.DataFrame(
-            columns=[
-                "event_time",
-                "metric_family",
-                "metric_value",
-                "metric_unit",
-                "entity_name",
-                "source_file_name",
-                "source_folder",
-                "ingested_at",
-            ]
+    source_file_name = Path(object_name).name
+    try:
+        source_folder = extract_source_folder(object_name)
+        raw_df = read_csv_from_minio(client, bucket, object_name)
+        stg_df = transform_sensor_dataframe(
+            df=raw_df,
+            source_folder=source_folder,
+            source_file_name=source_file_name,
         )
+        print(f"[OK] Transformé : {object_name} ({len(stg_df)} lignes)")
+        return stg_df
+    except Exception as e:
+        print(f"[WARN] Objet ignoré : {object_name} | raison : {e}")
+        return None
+
+
+def _assemble_frames(frames):
+    """
+    Concatène les DataFrames non vides et déduplique. Un seul pd.concat final
+    (jamais dans une boucle), conformément au Cours 2.
+    """
+    frames = [f for f in frames if f is not None]
+    if not frames:
+        return pd.DataFrame(columns=STAGING_COLUMNS)
 
     df = pd.concat(frames, ignore_index=True)
     df = df.drop_duplicates()
     return df
+
+
+def build_staging_dataframe_sequential(client, bucket, object_names):
+    """
+    Version séquentielle (baseline de référence pour le benchmark).
+    """
+    frames = [
+        read_and_transform_object(client, bucket, name) for name in object_names
+    ]
+    return _assemble_frames(frames)
+
+
+def build_staging_dataframe(client, bucket, object_names, max_workers=4):
+    """
+    Construit le DataFrame Staging global à partir des objets CSV Raw, en
+    parallélisant les lectures MinIO (tâche I/O-bound → ThreadPoolExecutor).
+
+    Le GIL étant relâché pendant les I/O réseau (get_object MinIO), les threads
+    lisent réellement en parallèle. La transformation pandas qui suit chaque
+    lecture est légère ; l'assemblage final fait UN seul pd.concat.
+
+    Parameters
+    ----------
+    client : Minio
+        Client MinIO partagé entre les threads.
+    bucket : str
+        Bucket source.
+    object_names : list[str]
+        Clés des objets CSV Raw à charger.
+    max_workers : int
+        Nombre de threads de lecture.
+
+    Returns
+    -------
+    pandas.DataFrame
+        DataFrame Staging concaténé et dédupliqué.
+    """
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        frames = list(
+            executor.map(
+                lambda name: read_and_transform_object(client, bucket, name),
+                object_names,
+            )
+        )
+    return _assemble_frames(frames)
 
 
 def load_to_bigquery(df, project_id, dataset, table, write_mode):
@@ -306,6 +384,7 @@ def main():
     print(f"Dataset BQ    : {args.dataset}")
     print(f"Table BQ      : {args.table}")
     print(f"Write mode    : {args.write_mode}")
+    print(f"Max workers   : {args.max_workers}")
 
     object_names = list_raw_csv_objects(
         client=minio_client,
@@ -315,11 +394,32 @@ def main():
 
     print(f"\nObjets CSV trouvés : {len(object_names)}")
 
-    stg_df = build_staging_dataframe(
-        client=minio_client,
-        bucket=args.bucket,
-        object_names=object_names,
-    )
+    if args.benchmark:
+        # Baseline séquentielle : lecture MinIO objet par objet.
+        start = time.perf_counter()
+        build_staging_dataframe_sequential(
+            client=minio_client, bucket=args.bucket, object_names=object_names,
+        )
+        t_sequential = time.perf_counter() - start
+
+        # Version parallèle : lectures MinIO concurrentes (I/O-bound).
+        start = time.perf_counter()
+        stg_df = build_staging_dataframe(
+            client=minio_client, bucket=args.bucket,
+            object_names=object_names, max_workers=args.max_workers,
+        )
+        t_parallel = time.perf_counter() - start
+
+        speedup = t_sequential / t_parallel if t_parallel > 0 else float("inf")
+        print("\n=== Benchmark lectures MinIO (Cours 2) ===")
+        print(f"Séquentiel : {t_sequential:.2f}s")
+        print(f"Parallèle  : {t_parallel:.2f}s ({args.max_workers} threads)")
+        print(f"Speedup    : {speedup:.1f}x")
+    else:
+        stg_df = build_staging_dataframe(
+            client=minio_client, bucket=args.bucket,
+            object_names=object_names, max_workers=args.max_workers,
+        )
 
     print(f"Lignes après concaténation/déduplication : {len(stg_df)}")
 
