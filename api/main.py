@@ -1,10 +1,13 @@
 from datetime import datetime
-from typing import Optional, List, Any
+from typing import Optional, List, Any, Dict
 
 import os
+import time
 
+import numpy as np
 from fastapi import FastAPI, Query, HTTPException
 from pydantic import BaseModel
+from numba import njit
 
 from google.cloud import bigquery
 from minio import Minio
@@ -49,6 +52,103 @@ def get_minio_client() -> Minio:
         secret_key=MINIO_SECRET_KEY,
         secure=MINIO_SECURE,
     )
+
+
+# ───────────────── Calcul de features (/ingest) ─────────────────
+#
+# Deux endpoints d'ingestion partagent le même contrat mais deux implémentations :
+#   /ingest       : Python pur (boucles), sert de baseline.
+#   /ingest_fast  : NumPy vectorisé + Numba compilé (mêmes fonctions que le
+#                   pipeline Staging->Curated, cf. staging_to_curated.py).
+# Traitement métier : z-score glissant de la puissance PAR APPAREIL, puis
+# comptage des anomalies (|z| au-dessus d'un seuil). C'est un calcul CPU-bound
+# représentatif de l'enrichissement fait dans la zone Curated.
+
+ROLLING_WINDOW = 12          # taille de la fenêtre glissante (nb de points)
+ANOMALY_Z_THRESHOLD = 3.0    # |z-score| au-delà duquel un point est anormal
+
+
+@njit(cache=True)
+def rolling_zscore(values, window):
+    """Z-score glissant causal, compilé en natif par Numba (identique à la
+    fonction du pipeline Staging->Curated). Ignore les NaN dans la fenêtre."""
+    n = len(values)
+    out = np.zeros(n)
+    for i in range(n):
+        lo = i - window + 1
+        if lo < 0:
+            lo = 0
+        s = 0.0
+        c = 0
+        for j in range(lo, i + 1):
+            v = values[j]
+            if not np.isnan(v):
+                s += v
+                c += 1
+        if c == 0 or np.isnan(values[i]):
+            out[i] = 0.0
+            continue
+        mu = s / c
+        var = 0.0
+        for j in range(lo, i + 1):
+            v = values[j]
+            if not np.isnan(v):
+                var += (v - mu) * (v - mu)
+        sd = (var / c) ** 0.5
+        out[i] = (values[i] - mu) / sd if sd > 0 else 0.0
+    return out
+
+
+def process_ingest_naive(readings, window=ROLLING_WINDOW, threshold=ANOMALY_Z_THRESHOLD):
+    """
+    Traitement NAÏF (baseline /ingest) : tout en Python pur, sans NumPy.
+    Regroupe les relevés par appareil, calcule le z-score glissant point par
+    point dans des boucles Python, et compte les anomalies.
+    """
+    # Regroupement manuel par appareil (ordre d'arrivée préservé).
+    by_device = {}
+    for r in readings:
+        by_device.setdefault(r["device"], []).append(r.get("power_w"))
+
+    n_anomalies = 0
+    for device, series in by_device.items():
+        n = len(series)
+        for i in range(n):
+            lo = max(0, i - window + 1)
+            w = [series[j] for j in range(lo, i + 1)
+                 if series[j] is not None]
+            if not w or series[i] is None:
+                continue
+            mu = sum(w) / len(w)
+            sd = (sum((x - mu) ** 2 for x in w) / len(w)) ** 0.5
+            if sd > 0:
+                z = (series[i] - mu) / sd
+                if abs(z) > threshold:
+                    n_anomalies += 1
+    return n_anomalies, len(by_device)
+
+
+def process_ingest_fast(readings, window=ROLLING_WINDOW, threshold=ANOMALY_Z_THRESHOLD):
+    """
+    Traitement OPTIMISÉ (/ingest_fast) : NumPy vectorisé + Numba compilé.
+    Un seul passage Python construit le tableau des puissances et regroupe les
+    indices par appareil ; le z-score glissant est ensuite calculé par la
+    fonction @njit rolling_zscore, et le comptage d'anomalies est vectorisé.
+    """
+    n = len(readings)
+    powers = np.empty(n, dtype=np.float64)
+    idx_by_device = {}
+    for i, r in enumerate(readings):
+        p = r.get("power_w")
+        powers[i] = np.nan if p is None else float(p)
+        idx_by_device.setdefault(r["device"], []).append(i)
+
+    n_anomalies = 0
+    for device, idxs in idx_by_device.items():
+        series = powers[idxs]                              # indexation NumPy
+        z = rolling_zscore(series, window)                # boucle compilée
+        n_anomalies += int(np.sum(np.abs(z) > threshold))  # comptage vectorisé
+    return n_anomalies, len(idx_by_device)
 
 
 # ───────────────── Modèles de réponse ─────────────────
@@ -406,4 +506,69 @@ def get_curated(
         page=page,
         page_size=page_size,
         total_rows=total_rows,
+    )
+
+# ───────────────── Endpoints d'ingestion (/ingest, /ingest_fast) ─────────────────
+#
+# Warm-up Numba au chargement du module : le 1er appel de rolling_zscore compile
+# la fonction. On le fait ici pour que le premier /ingest_fast ne paie pas le
+# coût de compilation JIT (ce serait un biais dans le benchmark).
+_ = rolling_zscore(np.zeros(3, dtype=np.float64), 2)
+
+
+class IngestData(BaseModel):
+    readings: List[Dict[str, Any]]
+
+
+class IngestRequest(BaseModel):
+    data: IngestData
+
+
+class IngestResponse(BaseModel):
+    mode: str
+    n_readings: int
+    n_devices: int
+    n_anomalies: int
+    processing_time_ms: float
+
+
+@app.post("/ingest", response_model=IngestResponse, tags=["ingest"])
+def ingest(request: IngestRequest):
+    """
+    Ingestion BASELINE : calcule les features d'anomalie (z-score glissant par
+    appareil) en Python pur. Sert de référence de performance pour /ingest_fast.
+
+    Corps attendu : {"data": {"readings": [{"device": "...", "power_w": ...}, ...]}}
+    """
+    readings = request.data.readings
+    start = time.perf_counter()
+    n_anomalies, n_devices = process_ingest_naive(readings)
+    elapsed_ms = (time.perf_counter() - start) * 1000.0
+    return IngestResponse(
+        mode="naive",
+        n_readings=len(readings),
+        n_devices=n_devices,
+        n_anomalies=n_anomalies,
+        processing_time_ms=round(elapsed_ms, 3),
+    )
+
+
+@app.post("/ingest_fast", response_model=IngestResponse, tags=["ingest"])
+def ingest_fast(request: IngestRequest):
+    """
+    Ingestion OPTIMISÉE : même traitement que /ingest, mais NumPy vectorisé +
+    Numba compilé. Doit offrir >= 30% d'amélioration de temps d'exécution.
+
+    Corps attendu : identique à /ingest.
+    """
+    readings = request.data.readings
+    start = time.perf_counter()
+    n_anomalies, n_devices = process_ingest_fast(readings)
+    elapsed_ms = (time.perf_counter() - start) * 1000.0
+    return IngestResponse(
+        mode="fast",
+        n_readings=len(readings),
+        n_devices=n_devices,
+        n_anomalies=n_anomalies,
+        processing_time_ms=round(elapsed_ms, 3),
     )
