@@ -8,3 +8,5 @@ uvicorn[standard]
 python-dotenv
 db-dtypes
 scikit-learn
+numba
+pydantic
