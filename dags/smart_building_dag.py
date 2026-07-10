@@ -15,7 +15,7 @@ scheduling de la source temps reel, et entrainement du modele ML :
 
 Pattern repris du TP4 : extract >> transform >> load, avec dependances explicites.
 """
-
+f
 from datetime import datetime, timedelta
 
 from airflow import DAG
