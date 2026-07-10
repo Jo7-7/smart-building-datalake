@@ -268,15 +268,17 @@ script correspondant dans le conteneur `pipeline` via `docker compose run`.
 
 ## 9. API Gateway
 
-Cinq endpoints, documentation interactive sur http://localhost:8000/docs.
+Sept endpoints, documentation interactive sur http://localhost:8000/docs.
 
-| Endpoint | Description |
-|----------|-------------|
-| `GET /health` | État de l'API, de MinIO et de BigQuery |
-| `GET /stats` | Compteurs globaux (objets Raw, lignes Staging, familles de métriques) |
-| `GET /raw` | Inventaire des objets de la zone Raw, filtrable par préfixe |
-| `GET /staging` | Lignes de la table Staging, paginées et filtrables |
-| `GET /curated` | Lignes d'une table Curated (paramètre `table`), paginées |
+| Endpoint | Méthode | Description |
+|----------|---------|-------------|
+| `/health` | GET | État de l'API, de MinIO et de BigQuery |
+| `/stats` | GET | Compteurs globaux (objets Raw, lignes Staging, familles de métriques) |
+| `/raw` | GET | Inventaire des objets de la zone Raw, filtrable par préfixe |
+| `/staging` | GET | Lignes de la table Staging, paginées et filtrables |
+| `/curated` | GET | Lignes d'une table Curated (paramètre `table`), paginées |
+| `/ingest` | POST | Ingestion de relevés (JSON) + calcul de features d'anomalie (baseline) |
+| `/ingest_fast` | POST | Même traitement, optimisé (NumPy + Numba) |
 
 ```bash
 curl "http://localhost:8000/stats"
@@ -286,7 +288,9 @@ curl "http://localhost:8000/curated?table=cur_anomaly_scores&entity=Fridge"
 ```
 
 Les requêtes BigQuery sont paramétrées et le nom de table Curated est validé
-contre une liste blanche, afin de prévenir toute injection.
+contre une liste blanche, afin de prévenir toute injection. Les endpoints
+`/ingest` et `/ingest_fast` portent la démonstration d'optimisation des
+performances (baseline vs version vectorisée/compilée).
 
 ---
 
