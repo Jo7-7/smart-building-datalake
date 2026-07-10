@@ -6,8 +6,6 @@ bâtiment connecté. Le projet implémente une architecture médaillon
 et une API), orchestrée par Apache Airflow, enrichie par un modèle de détection
 d'anomalies (Isolation Forest), et exposée via une API Gateway FastAPI.
 
-> Projet du cours *Data Lakes & Data Integration* — EFREI 2025-2026 (Yvann Vincent).
-
 ---
 
 ## 1. Contexte et objectif
@@ -147,11 +145,11 @@ smart-building-datalake/
 
 Fichier `.env` à la racine (non versionné) :
 
-```env
-MINIO_ACCESS_KEY=minio
-MINIO_SECRET_KEY=minio123
-GCP_PROJECT_ID=smart-building-datalake
-GOOGLE_APPLICATION_CREDENTIALS=/app/credentials/gcp-service-account.json
+```.env.example
+MINIO_ACCESS_KEY=
+MINIO_SECRET_KEY=
+GCP_PROJECT_ID=votre-projet
+GOOGLE_APPLICATION_CREDENTIALS=./credentials/gcp-service-account.json
 ```
 
 ---
@@ -191,27 +189,27 @@ Sur http://localhost:8080, activer puis déclencher le DAG
 # 1. Ingestion IoT -> Raw
 docker compose run --rm --no-deps pipeline ingestion/ingest_dataset.py \
   --dataset-root data --bucket raw --source-name smart_building_dataset \
-  --minio-endpoint minio:9000 --minio-access-key minio --minio-secret-key minio123
+  --minio-endpoint minio:9000 --minio-access-key <votre-access-key> --minio-secret-key <votre-secret-key>
 
 # 2. Ingestion API -> Raw
 docker compose run --rm --no-deps pipeline ingestion/ingest_api.py \
   --bucket raw --source-name open_meteo_api --api-type air_quality \
   --latitude 25.3488 --longitude 55.4054 \
   --start-date 2024-01-01 --end-date 2024-06-20 --timezone GMT \
-  --minio-endpoint minio:9000 --minio-access-key minio --minio-secret-key minio123
+  --minio-endpoint minio:9000 --minio-access-key <votre-access-key> --minio-secret-key <votre-secret-key>
 
 # 3. IoT Raw -> Staging (ecrase la table)
 docker compose run --rm --no-deps pipeline transformation/raw_to_staging.py \
   --bucket raw --dataset staging --table stg_sensor_timeseries \
   --source-name smart_building_dataset \
-  --minio-endpoint minio:9000 --minio-access-key minio --minio-secret-key minio123 \
+  --minio-endpoint minio:9000 --minio-access-key <votre-access-key> --minio-secret-key <votre-secret-key> \
   --gcp-project-id smart-building-datalake --write-mode WRITE_TRUNCATE
 
 # 4. API Raw -> Staging (ajoute l'air quality)
 docker compose run --rm --no-deps pipeline transformation/api_to_staging.py \
   --bucket raw --dataset staging --table stg_sensor_timeseries \
   --source-name open_meteo_api --api-type air_quality \
-  --minio-endpoint minio:9000 --minio-access-key minio --minio-secret-key minio123 \
+  --minio-endpoint minio:9000 --minio-access-key <votre-access-key> --minio-secret-key <votre-secret-key> \
   --gcp-project-id smart-building-datalake --write-mode WRITE_APPEND
 
 # 5. Staging -> Curated
@@ -225,14 +223,14 @@ docker compose run --rm --no-deps pipeline ml/train_isolation_forest.py \
   --dataset-curated curated --table cur_energy_by_device \
   --gcp-project-id smart-building-datalake \
   --bucket raw --model-prefix models --contamination 0.02 \
-  --minio-endpoint minio:9000 --minio-access-key minio --minio-secret-key minio123
+  --minio-endpoint minio:9000 --minio-access-key <votre-access-key> --minio-secret-key <votre-secret-key>
 
 # 7. Scoring des anomalies -> cur_anomaly_scores
 docker compose run --rm --no-deps pipeline ml/apply_models.py \
   --dataset-curated curated --features-table cur_energy_by_device \
   --scores-table cur_anomaly_scores --gcp-project-id smart-building-datalake \
   --bucket raw --model-prefix models \
-  --minio-endpoint minio:9000 --minio-access-key minio --minio-secret-key minio123 \
+  --minio-endpoint minio:9000 --minio-access-key <votre-access-key> --minio-secret-key <votre-secret-key> \
   --write-mode WRITE_TRUNCATE
 ```
 
