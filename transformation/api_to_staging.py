@@ -4,7 +4,7 @@ table Staging BigQuery, dans le MEME format long unifie que les capteurs IoT.
 
 Ce script lit les objets JSON de la zone Raw deposes par ingestion/ingest_api.py
 (prefixe source_api/), deplie les tableaux horaires en lignes longues, normalise
-l'horodatage en UTC, puis append le tout dans stg_sensor_timeseries.
+l'horodatage en UTC, puis fusionne le tout (MERGE) dans stg_sensor_timeseries.
 
 Choix d'architecture : on ne cree PAS de table large separee. La qualite d'air
 arrive dans la meme table longue avec des metric_family prefixees (air_pm2_5,
@@ -22,7 +22,7 @@ Usage:
         --minio-access-key minio \
         --minio-secret-key minio123 \
         --gcp-project-id smart-building-datalake \
-        --write-mode WRITE_APPEND
+        --write-mode MERGE
 """
 
 import argparse
@@ -30,6 +30,7 @@ import io
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 
 import pandas as pd
 from google.cloud import bigquery
@@ -62,6 +63,10 @@ FALLBACK_UNITS = {
 }
 
 
+# Une mesure est unique pour une heure, une variable et un lieu.
+BUSINESS_KEY = ["event_time", "metric_family", "entity_name"]
+
+
 def parse_args():
     """
     Parse les arguments de ligne de commande.
@@ -88,8 +93,8 @@ def parse_args():
     parser.add_argument(
         "--write-mode",
         type=str,
-        choices=["WRITE_APPEND", "WRITE_TRUNCATE"],
-        default="WRITE_APPEND",
+        choices=["MERGE", "WRITE_APPEND", "WRITE_TRUNCATE"],
+        default="MERGE",
     )
     return parser.parse_args()
 
@@ -167,7 +172,7 @@ def transform_api_payload(payload, api_type, entity_name, source_file_name):
 
         frame = pd.DataFrame(
             {
-                "event_time": event_time.values,
+                "event_time": event_time.dt.tz_convert(None).to_numpy(),
                 "metric_family": f"{prefix}{var}",
                 "metric_value": values.values,
                 "metric_unit": metric_unit,
@@ -195,6 +200,15 @@ def transform_api_payload(payload, api_type, entity_name, source_file_name):
             "ingested_at",
         ]
     ]
+
+
+def deduplicate(df):
+    """
+    Garde une seule ligne par mesure : celle du fichier le plus recent.
+
+    Les fichiers sont lus par ordre chronologique, donc keep="last" suffit.
+    """
+    return df.drop_duplicates(subset=BUSINESS_KEY, keep="last").reset_index(drop=True)
 
 
 def build_staging_dataframe(client, bucket, object_names, api_type, entity_name):
@@ -234,8 +248,7 @@ def build_staging_dataframe(client, bucket, object_names, api_type, entity_name)
         return pd.DataFrame(columns=columns)
 
     df = pd.concat(frames, ignore_index=True)
-    df = df.drop_duplicates()
-    return df
+    return deduplicate(df)
 
 
 def load_to_bigquery(df, project_id, dataset, table, write_mode):
@@ -261,6 +274,46 @@ def load_to_bigquery(df, project_id, dataset, table, write_mode):
 
     job = client.load_table_from_dataframe(df, table_id, job_config=job_config)
     job.result()
+
+
+def build_merge_sql(target, source):
+    """
+    Met a jour les mesures deja presentes et insere les nouvelles.
+    """
+    return f"""
+    MERGE INTO {target} AS T
+    USING {source} AS S
+    ON  T.event_time = S.event_time
+    AND T.metric_family = S.metric_family
+    AND T.entity_name = S.entity_name
+    WHEN MATCHED THEN UPDATE SET
+        metric_value = S.metric_value,
+        metric_unit = S.metric_unit,
+        source_file_name = S.source_file_name,
+        ingested_at = S.ingested_at
+    WHEN NOT MATCHED THEN INSERT
+        (event_time, metric_family, metric_value, metric_unit,
+         entity_name, source_file_name, source_folder, ingested_at)
+    VALUES
+        (S.event_time, S.metric_family, S.metric_value, S.metric_unit,
+         S.entity_name, S.source_file_name, S.source_folder, S.ingested_at)
+    """
+
+
+def merge_to_bigquery(df, project_id, dataset, table):
+    """
+    Charge le DataFrame dans une table temporaire, puis la fusionne avec Staging.
+    """
+    client = bigquery.Client(project=project_id)
+    tmp_table = f"{table}_tmp_{uuid4().hex[:8]}"
+    target = f"`{project_id}.{dataset}.{table}`"
+    source = f"`{project_id}.{dataset}.{tmp_table}`"
+
+    try:
+        load_to_bigquery(df, project_id, dataset, tmp_table, "WRITE_TRUNCATE")
+        client.query(build_merge_sql(target, source)).result()
+    finally:
+        client.delete_table(f"{project_id}.{dataset}.{tmp_table}", not_found_ok=True)
 
 
 def main():
@@ -311,13 +364,16 @@ def main():
         print("Verifie que ingest_api.py a bien depose du JSON sous le prefixe ci-dessus.")
         return
 
-    load_to_bigquery(
-        df=stg_df,
-        project_id=args.gcp_project_id,
-        dataset=args.dataset,
-        table=args.table,
-        write_mode=args.write_mode,
-    )
+    if args.write_mode == "MERGE":
+        merge_to_bigquery(stg_df, args.gcp_project_id, args.dataset, args.table)
+    else:
+        load_to_bigquery(
+            df=stg_df,
+            project_id=args.gcp_project_id,
+            dataset=args.dataset,
+            table=args.table,
+            write_mode=args.write_mode,
+        )
 
     finished_at = datetime.now(timezone.utc)
 

@@ -96,7 +96,7 @@ with DAG(
             f"{RUN} transformation/api_to_staging.py "
             f"--bucket raw --dataset staging --table stg_sensor_timeseries "
             f"--source-name open_meteo_api --api-type air_quality {MINIO_ARGS} "
-            f"--gcp-project-id {GCP_PROJECT} --write-mode WRITE_APPEND"
+            f"--gcp-project-id {GCP_PROJECT} --write-mode MERGE"
         ),
     )
 
@@ -123,7 +123,7 @@ with DAG(
     )
 
     # Dependances : les deux sources alimentent Raw, puis Staging dans le bon
-    # ordre (truncate fichier avant append API), puis Curated, puis scoring.
+    # ordre (truncate fichier avant fusion API), puis Curated, puis scoring.
     ingest_dataset >> raw_to_staging
     ingest_api >> api_to_staging
     raw_to_staging >> api_to_staging >> staging_to_curated >> apply_anomaly_models
@@ -158,7 +158,7 @@ with DAG(
             f"{RUN} transformation/api_to_staging.py "
             f"--bucket raw --dataset staging --table stg_sensor_timeseries "
             f"--source-name open_meteo_api --api-type air_quality {MINIO_ARGS} "
-            f"--gcp-project-id {GCP_PROJECT} --write-mode WRITE_APPEND"
+            f"--gcp-project-id {GCP_PROJECT} --write-mode MERGE"
         ),
     )
 
