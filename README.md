@@ -1,5 +1,7 @@
 # Smart Building Data Lake
 
+![Tests](https://github.com/Jo7-7/smart-building-datalake/actions/workflows/tests.yml/badge.svg)
+
 Pipeline de données complet pour la détection d'anomalies énergétiques dans un
 bâtiment connecté. Le projet implémente une architecture médaillon
 **Raw → Staging → Curated**, alimentée par deux sources (un dataset de fichiers
