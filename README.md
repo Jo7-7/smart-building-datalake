@@ -205,12 +205,12 @@ docker compose run --rm --no-deps pipeline transformation/raw_to_staging.py \
   --minio-endpoint minio:9000 --minio-access-key <votre-access-key> --minio-secret-key <votre-secret-key> \
   --gcp-project-id smart-building-datalake --write-mode WRITE_TRUNCATE
 
-# 4. API Raw -> Staging (ajoute l'air quality)
+# 4. API Raw -> Staging (fusionne l'air quality, sans doublon)
 docker compose run --rm --no-deps pipeline transformation/api_to_staging.py \
   --bucket raw --dataset staging --table stg_sensor_timeseries \
   --source-name open_meteo_api --api-type air_quality \
   --minio-endpoint minio:9000 --minio-access-key <votre-access-key> --minio-secret-key <votre-secret-key> \
-  --gcp-project-id smart-building-datalake --write-mode WRITE_APPEND
+  --gcp-project-id smart-building-datalake --write-mode MERGE
 
 # 5. Staging -> Curated
 docker compose run --rm --no-deps pipeline transformation/staging_to_curated.py \
@@ -235,7 +235,7 @@ docker compose run --rm --no-deps pipeline ml/apply_models.py \
 ```
 
 > **Ordre important.** L'étape 3 (`WRITE_TRUNCATE`) vide la table avant de la
-> recharger et doit précéder l'étape 4 (`WRITE_APPEND`), afin que la qualité
+> recharger et doit précéder l'étape 4 (`MERGE`), afin que la qualité
 > d'air soit ajoutée par-dessus l'IoT sans être écrasée.
 
 ---
@@ -349,8 +349,17 @@ indépendantes (les deux ingestions), et la gestion d'erreurs via `retries` /
 
 **Gouvernance anti *data swamp* (Cours 1).** La persistance de la zone Raw,
 l'auto-création idempotente du bucket, et les modes d'écriture maîtrisés
-(`WRITE_TRUNCATE` / `WRITE_APPEND`) constituent la gouvernance minimale qui évite
+(`WRITE_TRUNCATE` / `MERGE`) constituent la gouvernance minimale qui évite
 que le lac ne devienne un marécage de données ingérables.
+
+---
+
+### Lancer les tests
+
+```bash
+pip install -r requirements.txt -r requirements-dev.txt
+python -m pytest tests
+```
 
 ---
 
@@ -362,10 +371,12 @@ anti-pattern en production ; une approche plus robuste utiliserait le
 `DockerOperator`, un `KubernetesPodOperator` (un pod par tâche), ou des
 `PythonOperator` important directement les fonctions.
 
-**Idempotence.** L'ingestion API dépose un nouveau fichier à chaque run et la
-transformation associée est en `WRITE_APPEND` ; sans réinitialisation du Raw, les
-données d'air peuvent se dupliquer. En production, on garantirait l'idempotence
-par un `MERGE` BigQuery sur une clé, ou par un partitionnement par date.
+**Idempotence.** L'ingestion API dépose un nouveau fichier à chaque run, et la
+transformation relit tous les fichiers. Pour éviter les doublons, elle garde une
+seule ligne par mesure (`event_time`, `metric_family`, `entity_name`), puis la
+fusionne dans Staging avec un `MERGE`. Les tests exécutent cette fusion en local
+sur DuckDB, sans compte GCP. Prochaine amélioration : ne relire que les fichiers
+récents.
 
 **Découpage des DAG.** En entreprise, on découperait plutôt par source et par
 cadence de rafraîchissement, en reliant les DAG via les *Datasets* Airflow
